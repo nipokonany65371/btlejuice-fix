@@ -1,0 +1,276 @@
+--- a/hci.js
++++ b/hci.js
+@@ -21,6 +21,7 @@
+ 
+ var EVT_LE_CONN_COMPLETE = 0x01;
+ var EVT_LE_CONN_UPDATE_COMPLETE = 0x03;
++var EVT_LE_ENHANCED_CONN_COMPLETE = 0x0a; // reported instead of 0x01 for extended-advertising connections
+ 
+ var OGF_LINK_CTL = 0x01;
+ var OCF_DISCONNECT = 0x0006;
+@@ -45,6 +46,14 @@
+ var OCF_LE_SET_SCAN_RESPONSE_DATA = 0x0009;
+ var OCF_LE_SET_ADVERTISE_ENABLE = 0x000a;
+ var OCF_LE_LTK_NEG_REPLY = 0x001B;
++// Extended advertising (BT 5.0+). Some BT 5.x controllers accept or reject the
++// legacy advertising commands but never actually emit packets; extended
++// advertising (with the "use legacy PDUs" bit) is backward compatible with
++// legacy scanners/centrals and works where the legacy path silently fails.
++var OCF_LE_SET_EXTENDED_ADVERTISING_PARAMETERS = 0x0036;
++var OCF_LE_SET_EXTENDED_ADVERTISING_DATA = 0x0037;
++var OCF_LE_SET_EXTENDED_SCAN_RESPONSE_DATA = 0x0038;
++var OCF_LE_SET_EXTENDED_ADVERTISE_ENABLE = 0x0039;
+ 
+ var DISCONNECT_CMD = OCF_DISCONNECT | OGF_LINK_CTL << 10;
+ 
+@@ -63,6 +72,10 @@
+ var LE_SET_ADVERTISING_DATA_CMD = OCF_LE_SET_ADVERTISING_DATA | OGF_LE_CTL << 10;
+ var LE_SET_SCAN_RESPONSE_DATA_CMD = OCF_LE_SET_SCAN_RESPONSE_DATA | OGF_LE_CTL << 10;
+ var LE_SET_ADVERTISE_ENABLE_CMD = OCF_LE_SET_ADVERTISE_ENABLE | OGF_LE_CTL << 10;
++var LE_SET_EXTENDED_ADVERTISING_PARAMETERS_CMD = OCF_LE_SET_EXTENDED_ADVERTISING_PARAMETERS | OGF_LE_CTL << 10;
++var LE_SET_EXTENDED_ADVERTISING_DATA_CMD = OCF_LE_SET_EXTENDED_ADVERTISING_DATA | OGF_LE_CTL << 10;
++var LE_SET_EXTENDED_SCAN_RESPONSE_DATA_CMD = OCF_LE_SET_EXTENDED_SCAN_RESPONSE_DATA | OGF_LE_CTL << 10;
++var LE_SET_EXTENDED_ADVERTISE_ENABLE_CMD = OCF_LE_SET_EXTENDED_ADVERTISE_ENABLE | OGF_LE_CTL << 10;
+ var LE_LTK_NEG_REPLY_CMD = OCF_LE_LTK_NEG_REPLY | OGF_LE_CTL << 10;
+ 
+ var HCI_OE_USER_ENDED_CONNECTION = 0x13;
+@@ -235,7 +248,9 @@
+ 
+ Hci.prototype.setLeEventMask = function() {
+   var cmd = new Buffer(12);
+-  var leEventMask = new Buffer('1f00000000000000', 'hex');
++  // 0x1f = legacy conn complete, adv report, conn update, read remote features, LTK request.
++  // 0x02 in byte 1 (bit 9) = LE Enhanced Connection Complete, needed for extended advertising.
++  var leEventMask = new Buffer('1f02000000000000', 'hex');
+ 
+   // header
+   cmd.writeUInt8(HCI_COMMAND_PKT, 0);
+@@ -250,7 +265,121 @@
+   this._socket.write(cmd);
+ };
+ 
++// Decide whether to drive advertising over the BT 5.0+ extended-advertising
++// commands instead of the legacy ones. Default: on for HCI >= 5.0, because
++// several BT 5.x controllers never emit packets for the legacy commands.
++// Override with BLENO_HCI_EXT_ADV=0 (force legacy) or =1 (force extended).
++Hci.prototype._useExtendedAdvertising = function() {
++  if (process.env.BLENO_HCI_EXT_ADV === '0') {
++    return false;
++  }
++  if (process.env.BLENO_HCI_EXT_ADV === '1') {
++    return true;
++  }
++  return (typeof this._hciVersion === 'number' && this._hciVersion >= 0x09); // 0x09 = BT 5.0
++};
++
++Hci.prototype.setExtendedAdvertisingParameters = function() {
++  var cmd = new Buffer(4 + 25);
++  cmd.fill(0x00);
++
++  // header
++  cmd.writeUInt8(HCI_COMMAND_PKT, 0);
++  cmd.writeUInt16LE(LE_SET_EXTENDED_ADVERTISING_PARAMETERS_CMD, 1);
++  cmd.writeUInt8(25, 3); // length
++
++  var advertisementInterval = Math.floor((process.env.BLENO_ADVERTISING_INTERVAL ? parseInt(process.env.BLENO_ADVERTISING_INTERVAL) : 100) * 1.6);
++
++  var o = 4;
++  cmd.writeUInt8(0x00, o); o += 1;          // advertising handle
++  cmd.writeUInt16LE(0x0013, o); o += 2;     // event properties: connectable + scannable + use legacy PDUs
++  cmd.writeUIntLE(advertisementInterval, o, 3); o += 3; // primary adv interval min (3 bytes)
++  cmd.writeUIntLE(advertisementInterval, o, 3); o += 3; // primary adv interval max (3 bytes)
++  cmd.writeUInt8(0x07, o); o += 1;          // primary adv channel map (37/38/39)
++  cmd.writeUInt8(0x00, o); o += 1;          // own address type (public)
++  cmd.writeUInt8(0x00, o); o += 1;          // peer address type
++  o += 6;                                   // peer address (zeroed)
++  cmd.writeUInt8(0x00, o); o += 1;          // adv filter policy
++  cmd.writeInt8(0x7f, o); o += 1;           // adv tx power (0x7F = no preference)
++  cmd.writeUInt8(0x01, o); o += 1;          // primary adv PHY (LE 1M)
++  cmd.writeUInt8(0x00, o); o += 1;          // secondary adv max skip
++  cmd.writeUInt8(0x01, o); o += 1;          // secondary adv PHY (LE 1M)
++  cmd.writeUInt8(0x00, o); o += 1;          // advertising SID
++  cmd.writeUInt8(0x00, o); o += 1;          // scan request notification enable
++
++  debug('set extended advertisement parameters - writing: ' + cmd.toString('hex'));
++  this._socket.write(cmd);
++};
++
++Hci.prototype.setExtendedAdvertisingData = function(data) {
++  var len = data.length;
++  var cmd = new Buffer(4 + 4 + len);
++
++  // header
++  cmd.writeUInt8(HCI_COMMAND_PKT, 0);
++  cmd.writeUInt16LE(LE_SET_EXTENDED_ADVERTISING_DATA_CMD, 1);
++  cmd.writeUInt8(4 + len, 3); // length
++
++  cmd.writeUInt8(0x00, 4); // advertising handle
++  cmd.writeUInt8(0x03, 5); // operation: complete extended advertising data
++  cmd.writeUInt8(0x01, 6); // fragment preference: do not fragment
++  cmd.writeUInt8(len, 7);  // advertising data length
++  data.copy(cmd, 8);
++
++  debug('set extended advertisement data - writing: ' + cmd.toString('hex'));
++  this._socket.write(cmd);
++};
++
++Hci.prototype.setExtendedScanResponseData = function(data) {
++  var len = data.length;
++  var cmd = new Buffer(4 + 4 + len);
++
++  // header
++  cmd.writeUInt8(HCI_COMMAND_PKT, 0);
++  cmd.writeUInt16LE(LE_SET_EXTENDED_SCAN_RESPONSE_DATA_CMD, 1);
++  cmd.writeUInt8(4 + len, 3); // length
++
++  cmd.writeUInt8(0x00, 4); // advertising handle
++  cmd.writeUInt8(0x03, 5); // operation: complete scan response data
++  cmd.writeUInt8(0x01, 6); // fragment preference: do not fragment
++  cmd.writeUInt8(len, 7);  // scan response data length
++  data.copy(cmd, 8);
++
++  debug('set extended scan response data - writing: ' + cmd.toString('hex'));
++  this._socket.write(cmd);
++};
++
++Hci.prototype.setExtendedAdvertiseEnable = function(enabled) {
++  var cmd;
++
++  if (enabled) {
++    cmd = new Buffer(4 + 6);
++    cmd.writeUInt8(HCI_COMMAND_PKT, 0);
++    cmd.writeUInt16LE(LE_SET_EXTENDED_ADVERTISE_ENABLE_CMD, 1);
++    cmd.writeUInt8(6, 3);     // length
++    cmd.writeUInt8(0x01, 4);  // enable
++    cmd.writeUInt8(0x01, 5);  // number of sets
++    cmd.writeUInt8(0x00, 6);  // advertising handle
++    cmd.writeUInt16LE(0x0000, 7); // duration
++    cmd.writeUInt8(0x00, 9);  // max extended advertising events
++  } else {
++    cmd = new Buffer(4 + 2);
++    cmd.writeUInt8(HCI_COMMAND_PKT, 0);
++    cmd.writeUInt16LE(LE_SET_EXTENDED_ADVERTISE_ENABLE_CMD, 1);
++    cmd.writeUInt8(2, 3);     // length
++    cmd.writeUInt8(0x00, 4);  // disable
++    cmd.writeUInt8(0x00, 5);  // number of sets = 0 -> disable all
++  }
++
++  debug('set extended advertise enable - writing: ' + cmd.toString('hex'));
++  this._socket.write(cmd);
++};
++
+ Hci.prototype.setAdvertisingParameters = function() {
++  if (this._useExtendedAdvertising()) {
++    return this.setExtendedAdvertisingParameters();
++  }
++
+   var cmd = new Buffer(19);
+ 
+   // header
+@@ -277,6 +406,10 @@
+ };
+ 
+ Hci.prototype.setAdvertisingData = function(data) {
++  if (this._useExtendedAdvertising()) {
++    return this.setExtendedAdvertisingData(data);
++  }
++
+   var cmd = new Buffer(36);
+ 
+   cmd.fill(0x00);
+@@ -297,6 +430,10 @@
+ };
+ 
+ Hci.prototype.setScanResponseData = function(data) {
++  if (this._useExtendedAdvertising()) {
++    return this.setExtendedScanResponseData(data);
++  }
++
+   var cmd = new Buffer(36);
+ 
+   cmd.fill(0x00);
+@@ -317,6 +454,10 @@
+ };
+ 
+ Hci.prototype.setAdvertiseEnable = function(enabled) {
++  if (this._useExtendedAdvertising()) {
++    return this.setExtendedAdvertiseEnable(enabled);
++  }
++
+   var cmd = new Buffer(5);
+ 
+   // header
+@@ -512,6 +653,8 @@
+     var manufacturer = result.readUInt16LE(4);
+     var lmpSubVer = result.readUInt16LE(6);
+ 
++    this._hciVersion = hciVer; // remembered so advertising can pick legacy vs extended commands
++
+     if (hciVer < 0x06) {
+       this.emit('stateChange', 'unsupported');
+     } else if (this._state !== 'poweredOn') {
+@@ -527,15 +670,19 @@
+     debug('address = ' + this.address);
+ 
+     this.emit('addressChange', this.address);
+-  } else if (cmd === LE_SET_ADVERTISING_PARAMETERS_CMD) {
++  } else if (cmd === LE_SET_ADVERTISING_PARAMETERS_CMD ||
++             cmd === LE_SET_EXTENDED_ADVERTISING_PARAMETERS_CMD) {
+     this.emit('stateChange', 'poweredOn');
+ 
+     this.emit('leAdvertisingParametersSet', status);
+-  } else if (cmd === LE_SET_ADVERTISING_DATA_CMD) {
++  } else if (cmd === LE_SET_ADVERTISING_DATA_CMD ||
++             cmd === LE_SET_EXTENDED_ADVERTISING_DATA_CMD) {
+     this.emit('leAdvertisingDataSet', status);
+-  } else if (cmd === LE_SET_SCAN_RESPONSE_DATA_CMD) {
++  } else if (cmd === LE_SET_SCAN_RESPONSE_DATA_CMD ||
++             cmd === LE_SET_EXTENDED_SCAN_RESPONSE_DATA_CMD) {
+     this.emit('leScanResponseDataSet', status);
+-  } else if (cmd === LE_SET_ADVERTISE_ENABLE_CMD) {
++  } else if (cmd === LE_SET_ADVERTISE_ENABLE_CMD ||
++             cmd === LE_SET_EXTENDED_ADVERTISE_ENABLE_CMD) {
+     this.emit('leAdvertiseEnableSet', status);
+   } else if (cmd === READ_RSSI_CMD) {
+     handle = result.readUInt16LE(0);
+@@ -556,11 +703,40 @@
+ Hci.prototype.processLeMetaEvent = function(eventType, status, data) {
+   if (eventType === EVT_LE_CONN_COMPLETE) {
+     this.processLeConnComplete(status, data);
++  } else if (eventType === EVT_LE_ENHANCED_CONN_COMPLETE) {
++    this.processLeEnhancedConnComplete(status, data);
+   } else if (eventType === EVT_LE_CONN_UPDATE_COMPLETE) {
+     this.processLeConnUpdateComplete(status, data);
+   }
+ };
+ 
++// LE Enhanced Connection Complete has the same leading fields as the legacy
++// event but inserts two 6-byte resolvable-private-address fields after the peer
++// address, so interval/latency/timeout/accuracy are shifted by 12 bytes. We
++// re-emit the same 'leConnComplete' event the rest of bleno already listens for.
++Hci.prototype.processLeEnhancedConnComplete = function(status, data) {
++  var handle = data.readUInt16LE(0);
++  var role = data.readUInt8(2);
++  var addressType = data.readUInt8(3) === 0x01 ? 'random': 'public';
++  var address = data.slice(4, 10).toString('hex').match(/.{1,2}/g).reverse().join(':');
++  // data[10..15] = local RPA, data[16..21] = peer RPA (not needed here)
++  var interval = data.readUInt16LE(22) * 1.25;
++  var latency = data.readUInt16LE(24); // TODO: multiplier?
++  var supervisionTimeout = data.readUInt16LE(26) * 10;
++  var masterClockAccuracy = data.readUInt8(28); // TODO: multiplier?
++
++  debug('\t\t\thandle = ' + handle);
++  debug('\t\t\trole = ' + role);
++  debug('\t\t\taddress type = ' + addressType);
++  debug('\t\t\taddress = ' + address);
++  debug('\t\t\tinterval = ' + interval);
++  debug('\t\t\tlatency = ' + latency);
++  debug('\t\t\tsupervision timeout = ' + supervisionTimeout);
++  debug('\t\t\tmaster clock accuracy = ' + masterClockAccuracy);
++
++  this.emit('leConnComplete', status, handle, role, addressType, address, interval, latency, supervisionTimeout, masterClockAccuracy);
++};
++
+ Hci.prototype.processLeConnComplete = function(status, data) {
+   var handle = data.readUInt16LE(0);
+   var role = data.readUInt8(2);

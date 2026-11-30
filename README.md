@@ -16,6 +16,13 @@ modules otherwise fail to scan for devices.
   commands therefore run in `HCI_CHANNEL_USER` mode (exclusive adapter access)
   via the launcher `/opt/btlejuice-fix/btlejuice-run`. Set
   `BTLEJUICE_HCI_MODE=raw` to revert to the old shared behaviour.
+- **Clone never advertises / phone sees nothing.** On a 5.x controller `bleno`'s
+  *legacy* LE advertising commands (`0x2006`/`0x2008`/`0x200a`) are silently
+  broken — they either emit zero packets or are rejected with `0x0C` — so the
+  fake device never goes on air. The installer patches `bleno` to use *extended*
+  advertising (`0x2036`/`0x2037`/`0x2039`, with the legacy-PDU bit, still
+  compatible with legacy centrals) on BT 5.0+. Override with
+  `BLENO_HCI_EXT_ADV=0` (force legacy) or `=1` (force extended).
 - The two earlier `proxy.js` bugs (second-scan disconnect / unguarded
   `startScanning()` crash) are also patched.
 
