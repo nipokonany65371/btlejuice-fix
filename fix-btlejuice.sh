@@ -24,6 +24,13 @@
 #      drops every connected client. This is the most common real-world
 #      trigger for "it disconnects us when we search for targets a
 #      second time" and was reproduced live while diagnosing this.
+#   3. noble/bleno set a 14-byte HCI socket filter; Linux >= ~6.9 needs
+#      16 bytes and rejects it with EINVAL, so noble never receives any
+#      HCI event and hangs at state 'unknown' ("no devices" in the UI).
+#   4. On Bluetooth 5.x adapters the kernel uses extended LE commands, so
+#      the controller rejects noble's legacy scan commands (0x0C Command
+#      Disallowed). The wrappers therefore run in HCI_CHANNEL_USER mode
+#      (adapter taken exclusively, reset, restored on exit).
 #
 # What this script does, idempotently, regardless of your starting state
 # (nothing installed / partially installed / broken install / already
@@ -438,6 +445,33 @@ rm -rf node_modules package-lock.json
 "$NPM_BIN" install --unsafe-perm
 ok "Zaleznosci npm zainstalowane."
 
+# ---------------------------------------------------------------------------
+# 7b. BUGFIX (noble stuck at state 'unknown', "no devices" in the UI):
+#     noble 1.9.1 and bleno 0.4.0 pass a 14-byte buffer to
+#     setsockopt(SOL_HCI, HCI_FILTER), but sizeof(struct hci_ufilter) is 16
+#     (alignment padding). Linux >= ~6.9 validates optlen and rejects it
+#     with EINVAL ("onSocketError: Invalid argument" in DEBUG=hci output);
+#     with no filter installed the raw HCI socket receives NO events, so
+#     noble never sees any Command Complete and never reaches 'poweredOn'.
+#     Fix: allocate 16 zeroed bytes. Must run AFTER npm install (which
+#     recreates node_modules).
+# ---------------------------------------------------------------------------
+log "Lata rozmiar filtra HCI w noble/bleno (14 -> 16 bajtow, wymagane przez nowe jadra Linux) ..."
+for f in "${APP_DIR}/node_modules/noble/lib/hci-socket/hci.js" \
+         "${APP_DIR}/node_modules/bleno/lib/hci-socket/hci.js"; do
+  if [ ! -f "$f" ]; then
+    warn "Brak pliku ${f} -- pomijam."
+    continue
+  fi
+  sed -i 's/var filter = new Buffer(14);/var filter = new Buffer(16); filter.fill(0); \/\/ sizeof(struct hci_ufilter)==16; kernels >=6.9 reject 14 with EINVAL/' "$f"
+  if grep -q "var filter = new Buffer(16); filter.fill(0);" "$f"; then
+    ok "Filtr HCI poprawiony: ${f}"
+  else
+    err "Nie udalo sie poprawic filtra HCI w ${f}"
+    exit 1
+  fi
+done
+
 # Helper to check "does requiring this module throw" WITHOUT waiting for
 # the node process to exit on its own.
 #
@@ -496,6 +530,79 @@ fi
 # install there too as a guaranteed-to-work fallback.
 WRAPPER_DIRS="/usr/local/bin /usr/bin"
 
+# BUGFIX ("Command Disallowed" on Bluetooth 5.x adapters): even with the
+# filter fix above, when noble/bleno share the adapter with the kernel
+# (HCI_CHANNEL_RAW) the kernel has already driven a BT 5.x controller with
+# the *extended* LE scan/advertising commands. The spec forbids mixing
+# those with the *legacy* commands noble/bleno use, so the controller
+# answers LE Set Scan Parameters / Enable with status 0x0C (Command
+# Disallowed) -- 'poweredOn' is reached but nothing is ever discovered.
+# Fix: run in HCI_CHANNEL_USER mode -- the adapter is taken down, noble/
+# bleno get exclusive access and start with an HCI Reset, after which
+# legacy commands work. The launcher below does that (and brings the
+# adapter back up afterwards). It also rewrites "-i hciN" to "-i N",
+# because BtleJuice's own "hciN" code path brings the adapter back UP,
+# which would block the user channel. Set BTLEJUICE_HCI_MODE=raw to get
+# the old behaviour.
+LAUNCHER="${INSTALL_ROOT}/btlejuice-run"
+log "Tworze launcher ${LAUNCHER} (tryb HCI_CHANNEL_USER) ..."
+cat > "$LAUNCHER" <<'RUNEOF'
+#!/bin/bash
+# Usage: btlejuice-run <cmd_*.js> [btlejuice args...]
+NODE_BIN="@NODE_BIN@"
+SCRIPT="$1"; shift
+MODE="${BTLEJUICE_HCI_MODE:-user}"
+
+IFACE=0
+ARGS=()
+PASSTHRU=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i|--iface)
+      if [ $# -lt 2 ]; then ARGS+=("$1"); shift; continue; fi
+      v="$2"; shift 2 ;;
+    --iface=*)
+      v="${1#--iface=}"; shift ;;
+    -h|--help|-l|--list|-v|--version)
+      PASSTHRU=1; ARGS+=("$1"); shift; continue ;;
+    *)
+      ARGS+=("$1"); shift; continue ;;
+  esac
+  n="${v#hci}"; n="${n#HCI}"
+  case "$n" in
+    ''|*[!0-9]*) ARGS+=(-i "$v") ;;            # invalid: let BtleJuice report it
+    *) IFACE="$n"
+       if [ "$MODE" = user ]; then ARGS+=(-i "$n"); else ARGS+=(-i "$v"); fi ;;
+  esac
+done
+
+if [ "$MODE" != user ] || [ "$PASSTHRU" -eq 1 ]; then
+  exec "$NODE_BIN" "$SCRIPT" "${ARGS[@]}"
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[!] Uruchom przez sudo (tryb HCI_CHANNEL_USER wymaga roota)." >&2
+  exit 1
+fi
+if ! hciconfig "hci${IFACE}" >/dev/null 2>&1; then
+  echo "[!] Interfejs hci${IFACE} nie istnieje (sprawdz: hciconfig -a)." >&2
+  exit 1
+fi
+
+echo "[i] Tryb HCI_CHANNEL_USER: hci${IFACE} zostaje przejety na wylacznosc (hciconfig down);"
+echo "    po zakonczeniu (Ctrl+C) zostanie z powrotem podniesiony."
+hciconfig "hci${IFACE}" down
+restore() { hciconfig "hci${IFACE}" up 2>/dev/null; }
+trap restore EXIT
+trap ':' INT TERM   # let node handle Ctrl+C, then still run restore
+
+HCI_CHANNEL_USER=1 NOBLE_HCI_DEVICE_ID="$IFACE" BLENO_HCI_DEVICE_ID="$IFACE" \
+  "$NODE_BIN" "$SCRIPT" "${ARGS[@]}"
+RUNEOF
+sed -i "s|@NODE_BIN@|${NODE_BIN}|" "$LAUNCHER"
+chmod +x "$LAUNCHER"
+bash -n "$LAUNCHER"
+
 log "Instaluje polecenia 'btlejuice' i 'btlejuice-proxy' w: ${WRAPPER_DIRS} ..."
 
 for dir in $WRAPPER_DIRS; do
@@ -503,13 +610,13 @@ for dir in $WRAPPER_DIRS; do
 
   cat > "${dir}/btlejuice" <<WRAPEOF
 #!/bin/sh
-exec "${NODE_BIN}" "${APP_DIR}/bin/cmd_btlejuice.js" "\$@"
+exec "${LAUNCHER}" "${APP_DIR}/bin/cmd_btlejuice.js" "\$@"
 WRAPEOF
   chmod +x "${dir}/btlejuice"
 
   cat > "${dir}/btlejuice-proxy" <<WRAPEOF
 #!/bin/sh
-exec "${NODE_BIN}" "${APP_DIR}/bin/cmd_btlejuice_proxy.js" "\$@"
+exec "${LAUNCHER}" "${APP_DIR}/bin/cmd_btlejuice_proxy.js" "\$@"
 WRAPEOF
   chmod +x "${dir}/btlejuice-proxy"
 done
