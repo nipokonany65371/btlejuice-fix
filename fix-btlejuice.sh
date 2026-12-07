@@ -905,39 +905,72 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "[!] Uruchom przez sudo (tryb HCI_CHANNEL_USER wymaga roota)." >&2
   exit 1
 fi
-if ! hciconfig "hci${IFACE}" >/dev/null 2>&1; then
-  echo "[!] Interfejs hci${IFACE} nie istnieje (sprawdz: hciconfig -a)." >&2
+
+echo ""
+echo "=================================================================="
+echo "[i] Weryfikacja wstepna interfejsu hci${IFACE} przed uruchomieniem"
+echo "=================================================================="
+
+# 1) Czy interfejs w ogole istnieje. Jesli nie -- to problem sprzetowy/
+#    sterownikowy (zly port USB, martwy dongiel, ...), ktorego zaden skrypt
+#    nie naprawi, wiec konczymy od razu z jasnym komunikatem zamiast
+#    pozwolic BtleJuice polegnac pozniej z mniej czytelnym bledem.
+if hciconfig "hci${IFACE}" >/dev/null 2>&1; then
+  echo "[OK] Interfejs hci${IFACE} istnieje."
+else
+  echo "[!] BLAD: interfejs hci${IFACE} nie istnieje (sprawdz: hciconfig -a, lsusb)." >&2
+  echo "    System w ogole nie widzi tego adaptera -- sprobuj inny port USB" >&2
+  echo "    i sprawdz 'dmesg | tail' zaraz po podlaczeniu dongla." >&2
   exit 1
 fi
 
-# Sprzatanie przed przejeciem interfejsu: stary natywny kod noble/bleno nie
-# sprawdza wyniku bind() na kanale HCI_CHANNEL_USER, wiec jesli jakis
-# wczesniejszy, osierocony proces (np. po Ctrl+C, zamknietym terminalu albo
-# awaryjnym zabiciu okna) nadal trzyma TEN SAM interfejs na wylacznosc,
-# kolejne uruchomienie "wystartuje" bez bledu, a dopiero pierwsza komenda
-# HCI (np. "hci reset") padnie z mylacym EINVAL. Dlatego najpierw grzecznie
-# (SIGINT), a po chwili i tak (SIGKILL), konczymy taki stary proces na TYM
-# interfejsie, zanim sami po niego siegniemy.
+# 2) Osierocone procesy trzymajace TEN SAM interfejs (np. po przerwanym
+#    Ctrl+C albo zamknietym terminalu). Stary natywny kod noble/bleno nie
+#    sprawdza wyniku bind() na kanale HCI_CHANNEL_USER, wiec taki zombie
+#    objawia sie dopiero pozniej mylacym EINVAL na pierwszej komendzie HCI
+#    (np. "hci reset"), a nie czytelnym bledem na starcie.
 _pat="cmd_btlejuice(_proxy)?\\.js .*-i ${IFACE}\\b"
-pkill -INT -f "$_pat" 2>/dev/null
-for _try in 1 2 3 4 5; do
-  pgrep -f "$_pat" >/dev/null 2>&1 || break
-  sleep 1
-done
-pkill -9 -f "$_pat" 2>/dev/null
+_stale_pids="$(pgrep -f "$_pat" 2>/dev/null)"
+if [ -n "$_stale_pids" ]; then
+  echo "[!] UWAGA: wykryto osierocony(e) proces(y) na hci${IFACE}: ${_stale_pids}"
+  echo "    (zapewne po przerwanym Ctrl+C lub zamknietym terminalu). Koncze je ..."
+  pkill -INT -f "$_pat" 2>/dev/null
+  for _try in 1 2 3 4 5; do
+    pgrep -f "$_pat" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  pkill -9 -f "$_pat" 2>/dev/null
+  if pgrep -f "$_pat" >/dev/null 2>&1; then
+    echo "[!] BLAD: nie udalo sie zakonczyc starego procesu (PID: ${_stale_pids})." >&2
+    echo "    Zakoncz go recznie ('sudo kill -9 ${_stale_pids}') i sprobuj ponownie." >&2
+    exit 1
+  fi
+  echo "[OK] Osierocone procesy zakonczone, interfejs zwolniony."
+else
+  echo "[OK] Brak osieroconych procesow trzymajacych hci${IFACE}."
+fi
 
-# Upewnij sie, ze bluetoothd/rfkill nie beda rywalizowac o adapter w trakcie
-# przejmowania kanalu (nie wylaczamy uslugi na stale -- to samo robi juz
-# BtleJuice we wlasnym kodzie, tu tylko strachujemy przed wyscigiem czasowym).
+# 3) rfkill i bluetoothd nie moga rywalizowac o adapter w trakcie przejmowania
+#    kanalu (BtleJuice sam tez probuje zatrzymac usluge, to tylko dodatkowe
+#    zabezpieczenie przed wyscigiem czasowym).
 rfkill unblock bluetooth 2>/dev/null
-systemctl stop bluetooth 2>/dev/null
+if rfkill list 2>/dev/null | grep -A1 -i bluetooth | grep -qi "yes"; then
+  echo "[!] UWAGA: rfkill nadal zglasza Bluetooth jako zablokowany po probie odblokowania." >&2
+else
+  echo "[OK] rfkill nie blokuje Bluetootha."
+fi
+if systemctl is-active --quiet bluetooth 2>/dev/null; then
+  echo "[i] Usluga bluetooth byla aktywna -- zatrzymuje ja na czas dzialania ..."
+  systemctl stop bluetooth 2>/dev/null
+fi
+echo "[OK] Usluga bluetoothd nie bedzie rywalizowac o adapter."
 
+# 4) Wlasciwe przejecie interfejsu. Niektore adaptery (np. Parani/CSR8510)
+#    potrafia odpowiedziec na pierwsza probe "down" przejsciowym bledem
+#    ("Can't init device: ..."); zamiast poddawac sie od razu, ponawiamy
+#    kilka razy -- to zwykle wystarcza.
 echo "[i] Tryb HCI_CHANNEL_USER: hci${IFACE} zostaje przejety na wylacznosc (hciconfig down);"
 echo "    po zakonczeniu (Ctrl+C) zostanie z powrotem podniesiony."
-
-# Niektore adaptery (np. Parani/CSR8510) potrafia odpowiedziec na pierwsza
-# probe "down" przejsciowym bledem ("Can't init device: ..."). Zamiast
-# poddawac sie od razu, ponawiamy kilka razy -- to zwykle wystarcza.
 _down_ok=0
 for _try in 1 2 3 4 5; do
   if hciconfig "hci${IFACE}" down 2>/dev/null; then
@@ -946,12 +979,19 @@ for _try in 1 2 3 4 5; do
   fi
   sleep 1
 done
-if [ "$_down_ok" -ne 1 ]; then
-  echo "[!] Nie udalo sie przelaczyc hci${IFACE} w tryb down po kilku probach." >&2
-  echo "    To juz problem sprzetowy/sterownikowy tego adaptera (sprawdz" >&2
-  echo "    'hciconfig -a' i 'dmesg | tail'), nie usterka BtleJuice." >&2
+if [ "$_down_ok" -eq 1 ]; then
+  echo "[OK] hci${IFACE} przelaczony w tryb down, gotowy do przejecia."
+else
+  echo "[!] BLAD: nie udalo sie przelaczyc hci${IFACE} w tryb down po 5 probach." >&2
+  echo "    To juz problem sprzetowy/sterownikowy tego konkretnego adaptera" >&2
+  echo "    (sprawdz 'hciconfig -a' i 'dmesg | tail'), nie usterka BtleJuice." >&2
   exit 1
 fi
+
+echo "=================================================================="
+echo "[OK] Weryfikacja wstepna zakonczona pomyslnie -- startuje BtleJuice."
+echo "=================================================================="
+echo ""
 
 restore() { hciconfig "hci${IFACE}" up 2>/dev/null; }
 trap restore EXIT
