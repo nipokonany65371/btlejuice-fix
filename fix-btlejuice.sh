@@ -910,9 +910,49 @@ if ! hciconfig "hci${IFACE}" >/dev/null 2>&1; then
   exit 1
 fi
 
+# Sprzatanie przed przejeciem interfejsu: stary natywny kod noble/bleno nie
+# sprawdza wyniku bind() na kanale HCI_CHANNEL_USER, wiec jesli jakis
+# wczesniejszy, osierocony proces (np. po Ctrl+C, zamknietym terminalu albo
+# awaryjnym zabiciu okna) nadal trzyma TEN SAM interfejs na wylacznosc,
+# kolejne uruchomienie "wystartuje" bez bledu, a dopiero pierwsza komenda
+# HCI (np. "hci reset") padnie z mylacym EINVAL. Dlatego najpierw grzecznie
+# (SIGINT), a po chwili i tak (SIGKILL), konczymy taki stary proces na TYM
+# interfejsie, zanim sami po niego siegniemy.
+_pat="cmd_btlejuice(_proxy)?\\.js .*-i ${IFACE}\\b"
+pkill -INT -f "$_pat" 2>/dev/null
+for _try in 1 2 3 4 5; do
+  pgrep -f "$_pat" >/dev/null 2>&1 || break
+  sleep 1
+done
+pkill -9 -f "$_pat" 2>/dev/null
+
+# Upewnij sie, ze bluetoothd/rfkill nie beda rywalizowac o adapter w trakcie
+# przejmowania kanalu (nie wylaczamy uslugi na stale -- to samo robi juz
+# BtleJuice we wlasnym kodzie, tu tylko strachujemy przed wyscigiem czasowym).
+rfkill unblock bluetooth 2>/dev/null
+systemctl stop bluetooth 2>/dev/null
+
 echo "[i] Tryb HCI_CHANNEL_USER: hci${IFACE} zostaje przejety na wylacznosc (hciconfig down);"
 echo "    po zakonczeniu (Ctrl+C) zostanie z powrotem podniesiony."
-hciconfig "hci${IFACE}" down
+
+# Niektore adaptery (np. Parani/CSR8510) potrafia odpowiedziec na pierwsza
+# probe "down" przejsciowym bledem ("Can't init device: ..."). Zamiast
+# poddawac sie od razu, ponawiamy kilka razy -- to zwykle wystarcza.
+_down_ok=0
+for _try in 1 2 3 4 5; do
+  if hciconfig "hci${IFACE}" down 2>/dev/null; then
+    _down_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$_down_ok" -ne 1 ]; then
+  echo "[!] Nie udalo sie przelaczyc hci${IFACE} w tryb down po kilku probach." >&2
+  echo "    To juz problem sprzetowy/sterownikowy tego adaptera (sprawdz" >&2
+  echo "    'hciconfig -a' i 'dmesg | tail'), nie usterka BtleJuice." >&2
+  exit 1
+fi
+
 restore() { hciconfig "hci${IFACE}" up 2>/dev/null; }
 trap restore EXIT
 trap ':' INT TERM   # let node handle Ctrl+C, then still run restore
