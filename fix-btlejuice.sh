@@ -1644,6 +1644,206 @@ DEBUGPROFILEPATCHEOF
 fi
 
 # ---------------------------------------------------------------------------
+# 7i. BUGFIX (connect fails intermittently with "Command Disallowed (0x0C)",
+#     found live thanks to the 7j error logging below): proxy.js's discover
+#     handler called noble.stopScanning() and, with NO wait at all, called
+#     connectDevice() (which sends LE Create Connection) right after.
+#     noble.stopScanning() only writes the raw "LE Set Scan Enable
+#     (disable)" HCI command to the socket -- it does not wait for the
+#     controller to actually confirm it. Sending LE Create Connection
+#     immediately after races that disable command: the controller is
+#     still busy processing it and refuses the new command with "Command
+#     Disallowed (0x0C)" -- confirmed live, repeatedly, once 7j's logging
+#     made the previously-silent failure visible. Fix: noble already
+#     supports waiting for the stop to complete (noble.stopScanning(cb)
+#     fires cb on the 'scanStop' event) -- use it instead of firing both
+#     commands back-to-back with no synchronization.
+# 7j. BUGFIX (both found while diagnosing 7i -- a connect failure was
+#     completely invisible before this): (a) proxy.js's connectDevice()
+#     already called this.send('ready', false) when the real connect
+#     failed, but with ZERO logging, so a failure looked identical in the
+#     logs to "still acquiring the target" -- impossible to tell apart.
+#     (b) core.js's this.proxy.on('ready', ...) handler ignored the
+#     success/error argument entirely and always reported "connected" to
+#     the UI and its own log, even for the ready:false error path -- so a
+#     failed attempt was reported as a success, which is what made 7i's
+#     actual failure look like a mystery "doesn't clone" case instead of
+#     the connect failure it actually was. Fix: log the real error in
+#     proxy.js, and have core.js respect the flag instead of ignoring it.
+#     Must run AFTER npm install. Idempotent: skipped if already applied.
+# ---------------------------------------------------------------------------
+if [ ! -f "$CORE_JS" ] || [ ! -f "${APP_DIR}/proxy.js" ]; then
+  warn "Brak core.js/proxy.js -- pomijam poprawki stopScanning race + widocznosc bledow connect."
+else
+  log "Lata proxy.js/core.js: stopScanning() czeka na potwierdzenie, bledy connect sa widoczne ..."
+  _CONNECT_VISIBILITY_PATCH="$(mktemp --suffix=.py)"
+  cat > "$_CONNECT_VISIBILITY_PATCH" <<'CONNECTVISIBILITYPATCHEOF'
+import sys
+
+
+def replace_once(text, old, new, label):
+    count = text.count(old)
+    if count == 0:
+        raise SystemExit("ANCHOR_NOT_FOUND: " + label)
+    if count > 1:
+        raise SystemExit("ANCHOR_NOT_UNIQUE: " + label)
+    return text.replace(old, new, 1)
+
+
+def patch_core(path):
+    with open(path, "r") as f:
+        text = f.read()
+    if "READY_FLAG_FIX" in text:
+        return False
+
+    text = replace_once(
+        text,
+        "  this.proxy.on('ready', function(){\n"
+        "    this.status = 'connected';\n"
+        "\n"
+        "    this.logger.info('proxy set up and ready to use =)');\n"
+        "    client.emit('ready');\n"
+        "    client.emit('app.status', 'connected');\n"
+        "    client.emit('app.target', this.target);\n"
+        "  }.bind(this));",
+        "  this.proxy.on('ready', function(success){\n"
+        "    /* BUGFIX (READY_FLAG_FIX): this handler used to ignore the argument\n"
+        "     * entirely and always report \"connected\", even for the error path\n"
+        "     * (proxy.js sends 'ready', false when the real connect or service\n"
+        "     * discovery failed) -- so a failed attempt looked identical to a\n"
+        "     * successful one in the UI and in these logs, with nothing to tell\n"
+        "     * them apart. Respect the flag. */\n"
+        "    if (success === false) {\n"
+        "      this.status = 'disconnected';\n"
+        "      this.logger.error('proxy reported a failed connect/discovery (ready: false) -- not actually connected.');\n"
+        "      client.emit('app.status', 'disconnected');\n"
+        "      return;\n"
+        "    }\n"
+        "\n"
+        "    this.status = 'connected';\n"
+        "\n"
+        "    this.logger.info('proxy set up and ready to use =)');\n"
+        "    client.emit('ready');\n"
+        "    client.emit('app.status', 'connected');\n"
+        "    client.emit('app.target', this.target);\n"
+        "  }.bind(this));",
+        "core.js: this.proxy.on('ready', ...)",
+    )
+
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
+
+def patch_proxy(path):
+    with open(path, "r") as f:
+        text = f.read()
+    changed = False
+
+    if "STOPSCAN_RACE_FIX" not in text:
+        text = replace_once(
+            text,
+            "    noble.on('discover', function(peripheral){\n"
+            "        if (peripheral.address.toLowerCase() === this.target.toLowerCase()) {\n"
+            "          noble.stopScanning();\n"
+            "          this.connectDevice(peripheral, config);\n"
+            "        }\n"
+            "      }.bind(this)\n"
+            "    );",
+            "    noble.on('discover', function(peripheral){\n"
+            "        if (peripheral.address.toLowerCase() === this.target.toLowerCase()) {\n"
+            "          /* BUGFIX (STOPSCAN_RACE_FIX): noble.stopScanning() only sends the\n"
+            "           * raw \"LE Set Scan Enable (disable)\" HCI command -- it does not\n"
+            "           * wait for the controller to actually confirm it. Calling\n"
+            "           * connectDevice() (which sends LE Create Connection) right after,\n"
+            "           * with no wait, races that disable command: the controller is\n"
+            "           * still busy with it and refuses the new LE Create Connection\n"
+            "           * with \"Command Disallowed (0x0C)\". Confirmed live. Wait for the\n"
+            "           * 'scanStop' callback (noble.js supports this natively) so the\n"
+            "           * controller has actually finished stopping before connecting. */\n"
+            "          noble.stopScanning(function(){\n"
+            "            this.connectDevice(peripheral, config);\n"
+            "          }.bind(this));\n"
+            "        }\n"
+            "      }.bind(this)\n"
+            "    );",
+            "proxy.js: acquireTarget() discover handler",
+        )
+        changed = True
+
+    if "CONNECT_ERROR_HANDLING" not in text:
+        text = replace_once(
+            text,
+            "      } else {\n"
+            "        this.send('ready', false);\n"
+            "      }\n"
+            "    }\n"
+            "  }.bind(this));\n"
+            "};",
+            "      } else {\n"
+            "        /* BUGFIX (CONNECT_ERROR_HANDLING): this.device.connect()'s own\n"
+            "         * error param was truthy here -- the real connect attempt itself\n"
+            "         * failed. This already correctly sends ready:false, but did so\n"
+            "         * with ZERO logging -- confirmed live: a real connect failure\n"
+            "         * just stops dead right after \"Acquiring target ...\", with\n"
+            "         * nothing in the console to say why, indistinguishable from\n"
+            "         * \"still in progress\". Log the actual error. */\n"
+            "        console.log(('[error] failed to connect to target device: ' + error).red);\n"
+            "        this.send('ready', false);\n"
+            "      }\n"
+            "    }\n"
+            "  }.bind(this));\n"
+            "};",
+            "proxy.js: connectDevice() missing error log",
+        )
+        changed = True
+
+    if changed:
+        with open(path, "w") as f:
+            f.write(text)
+    return changed
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: fix_connect_visibility.py <core.js> <proxy.js>")
+    core_path, proxy_path = sys.argv[1], sys.argv[2]
+
+    applied_core = patch_core(core_path)
+    applied_proxy = patch_proxy(proxy_path)
+
+    if not applied_core and not applied_proxy:
+        print("ALREADY_APPLIED")
+    else:
+        print("APPLIED")
+
+
+if __name__ == "__main__":
+    main()
+CONNECTVISIBILITYPATCHEOF
+  _PATCH_PY="$(command -v python3 || command -v python)"
+  if [ -z "$_PATCH_PY" ]; then
+    err "Brak python3/python -- potrzebny do poprawek stopScanning/widocznosci bledow."
+    rm -f "$_CONNECT_VISIBILITY_PATCH"
+    exit 1
+  fi
+  if _CONNECT_VISIBILITY_RESULT="$("$_PATCH_PY" "$_CONNECT_VISIBILITY_PATCH" "$CORE_JS" "${APP_DIR}/proxy.js" 2>&1)"; then
+    if "$NODE_BIN" --check "$CORE_JS" && "$NODE_BIN" --check "${APP_DIR}/proxy.js"; then
+      ok "Poprawki stopScanning race + widocznosc bledow connect zastosowane (${_CONNECT_VISIBILITY_RESULT})."
+    else
+      err "Poprawki zastosowane, ale wynikowy plik nie przechodzi 'node --check'."
+      rm -f "$_CONNECT_VISIBILITY_PATCH"
+      exit 1
+    fi
+  else
+    err "Nie udalo sie zastosowac poprawek stopScanning/widocznosci bledow: ${_CONNECT_VISIBILITY_RESULT}"
+    rm -f "$_CONNECT_VISIBILITY_PATCH"
+    exit 1
+  fi
+  rm -f "$_CONNECT_VISIBILITY_PATCH"
+fi
+
+# ---------------------------------------------------------------------------
 # 8. Install wrapper commands
 # ---------------------------------------------------------------------------
 #
