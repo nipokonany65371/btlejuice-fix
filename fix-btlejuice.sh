@@ -61,7 +61,25 @@
 #      this -- it needs a full USB-level power cycle. btlejuice-run now
 #      unbinds/rebinds the underlying USB device (only for CSR8510,
 #      idVendor=0a12/idProduct=0001) every time it starts, before taking
-#      over the interface.
+#      over the interface. Confirmed this alone does NOT fix "connect
+#      spins forever" by itself -- see item 8, the actual root cause.
+#   8. The REAL root cause of "connect to target spins forever, works
+#      ~1% of the time": noble's NobleBindings.connect() (hci-socket
+#      bindings.js) tracks one single in-flight connection attempt via
+#      this._pendingConnectionUuid, and LE Create Connection has NO
+#      built-in timeout. If the controller never completes it (target
+#      out of range / not in its connectable window at that exact
+#      instant), nothing ever clears that flag, because noble never
+#      sends LE Create Connection Cancel. Every later connect() call
+#      then just silently pushes onto an internal queue forever: zero
+#      HCI traffic, zero error, proxy.js's own console.log trail stops
+#      dead right after "Acquiring target ...". Confirmed live: a full
+#      fresh btlejuice-proxy session showed three separate "Acquiring
+#      target" attempts and a raw HCI capture (btmon) for that same
+#      session showing zero LE Create Connection commands ever sent.
+#      Fix: patch noble to cancel a stuck attempt after a timeout
+#      (default 15s, override with NOBLE_CONNECT_TIMEOUT=<ms>) so the
+#      pending connection actually resolves and the queue drains.
 #
 # What this script does, idempotently, regardless of your starting state
 # (nothing installed / partially installed / broken install / already
@@ -967,6 +985,243 @@ if command -v systemctl >/dev/null 2>&1; then
   fi
 else
   warn "Brak 'systemctl' -- pomijam usluge systemd, zostaje tylko regula udev (moze nie przetrwac reboota)."
+fi
+
+# ---------------------------------------------------------------------------
+# 7e. BUGFIX (connect to target spins forever, ~99% of attempts never even
+#     send a command): noble's NobleBindings.connect() tracks one single
+#     in-flight attempt via this._pendingConnectionUuid. LE Create
+#     Connection has NO built-in timeout -- if the controller never
+#     completes it (target out of range / not in its connectable window at
+#     that exact instant), nothing ever clears that flag, since noble never
+#     sends LE Create Connection Cancel. Every later connect() call then
+#     just silently pushes onto this._connectionQueue forever: zero HCI
+#     traffic, zero error, proxy.js's own console.log trail stops dead
+#     right after "Acquiring target ...". Confirmed live with a raw HCI
+#     capture (btmon) and by reading noble's source directly: a full fresh
+#     session showed repeated "Acquiring target" log lines with nothing
+#     after them, and zero LE Create Connection commands at the HCI level.
+#     Fix: patch noble to cancel a stuck attempt after a timeout (default
+#     15s, override with NOBLE_CONNECT_TIMEOUT=<ms>) so the pending
+#     connection actually resolves and the queue (including whatever the
+#     user clicked meanwhile) drains. Must run AFTER npm install (which
+#     recreates node_modules). Idempotent: skipped if already applied.
+# ---------------------------------------------------------------------------
+NOBLE_HCI="${APP_DIR}/node_modules/noble/lib/hci-socket/hci.js"
+NOBLE_BINDINGS="${APP_DIR}/node_modules/noble/lib/hci-socket/bindings.js"
+if [ ! -f "$NOBLE_HCI" ] || [ ! -f "$NOBLE_BINDINGS" ]; then
+  warn "Brak plikow noble (hci.js/bindings.js) -- pomijam poprawke zawieszajacego sie connect()."
+else
+  log "Lata noble: dodaje timeout + LE Create Connection Cancel dla zawieszonych prob connect ..."
+  _NOBLE_CONNECT_PATCH="$(mktemp --suffix=.py)"
+  cat > "$_NOBLE_CONNECT_PATCH" <<'NOBLECONNECTPATCHEOF'
+import sys
+
+MARKER = "createLeConnCancel"
+
+
+def replace_once(text, old, new, label):
+    count = text.count(old)
+    if count == 0:
+        raise SystemExit("ANCHOR_NOT_FOUND: " + label)
+    if count > 1:
+        raise SystemExit("ANCHOR_NOT_UNIQUE: " + label)
+    return text.replace(old, new, 1)
+
+
+def patch_hci(path):
+    with open(path, "r") as f:
+        text = f.read()
+
+    if MARKER in text:
+        return False
+
+    text = replace_once(
+        text,
+        "var OCF_LE_CREATE_CONN = 0x000d;\n",
+        "var OCF_LE_CREATE_CONN = 0x000d;\n"
+        "var OCF_LE_CREATE_CONN_CANCEL = 0x000e;\n",
+        "hci.js: OCF_LE_CREATE_CONN constant",
+    )
+
+    text = replace_once(
+        text,
+        "var LE_CREATE_CONN_CMD = OCF_LE_CREATE_CONN | OGF_LE_CTL << 10;\n",
+        "var LE_CREATE_CONN_CMD = OCF_LE_CREATE_CONN | OGF_LE_CTL << 10;\n"
+        "var LE_CREATE_CONN_CANCEL_CMD = OCF_LE_CREATE_CONN_CANCEL | OGF_LE_CTL << 10;\n",
+        "hci.js: LE_CREATE_CONN_CMD constant",
+    )
+
+    text = replace_once(
+        text,
+        "  debug('create le conn - writing: ' + cmd.toString('hex'));\n"
+        "  this._socket.write(cmd);\n"
+        "};\n",
+        "  debug('create le conn - writing: ' + cmd.toString('hex'));\n"
+        "  this._socket.write(cmd);\n"
+        "};\n"
+        "\n"
+        "/* BUGFIX (connect() hangs forever / later connects silently\n"
+        " * blackholed): LE Create Connection has no built-in timeout -- if\n"
+        " * the controller never completes it (target out of range / not in\n"
+        " * its connectable window at that instant), nothing ever tells the\n"
+        " * host, so NobleBindings never clears _pendingConnectionUuid and\n"
+        " * every later connect() call just queues forever with zero HCI\n"
+        " * traffic and zero error. bindings.js cancels a stuck attempt\n"
+        " * after a timeout using this command so it actually resolves. */\n"
+        "Hci.prototype.createLeConnCancel = function() {\n"
+        "  var cmd = new Buffer(4);\n"
+        "\n"
+        "  // header\n"
+        "  cmd.writeUInt8(HCI_COMMAND_PKT, 0);\n"
+        "  cmd.writeUInt16LE(LE_CREATE_CONN_CANCEL_CMD, 1);\n"
+        "\n"
+        "  // length\n"
+        "  cmd.writeUInt8(0x00, 3);\n"
+        "\n"
+        "  debug('create le conn cancel - writing: ' + cmd.toString('hex'));\n"
+        "  this._socket.write(cmd);\n"
+        "};\n",
+        "hci.js: end of createLeConn function",
+    )
+
+    text = replace_once(
+        text,
+        "    this.emit('rssiRead', handle, rssi);\n"
+        "  }\n"
+        "};\n",
+        "    this.emit('rssiRead', handle, rssi);\n"
+        "  } else if (cmd === LE_CREATE_CONN_CANCEL_CMD) {\n"
+        "    /* BUGFIX: if cancelling a stuck connect attempt is itself\n"
+        "     * refused, nothing else will ever clear it -- force it the\n"
+        "     * same way a failed LE Create Connection command status\n"
+        "     * does (see processCmdStatusEvent above). */\n"
+        "    if (status !== 0) {\n"
+        "      this.emit('leConnComplete', status);\n"
+        "    }\n"
+        "  }\n"
+        "};\n",
+        "hci.js: end of processCmdCompleteEvent",
+    )
+
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
+
+def patch_bindings(path):
+    with open(path, "r") as f:
+        text = f.read()
+
+    if MARKER in text:
+        return False
+
+    text = replace_once(
+        text,
+        "  this._pendingConnectionUuid = null;\n"
+        "  this._connectionQueue = [];\n",
+        "  this._pendingConnectionUuid = null;\n"
+        "  this._pendingConnectionTimeout = null;\n"
+        "  this._connectionQueue = [];\n",
+        "bindings.js: constructor pendingConnectionUuid init",
+    )
+
+    text = replace_once(
+        text,
+        "NobleBindings.prototype.connect = function(peripheralUuid) {\n"
+        "  var address = this._addresses[peripheralUuid];\n"
+        "  var addressType = this._addresseTypes[peripheralUuid];\n"
+        "\n"
+        "  if (!this._pendingConnectionUuid) {\n"
+        "    this._pendingConnectionUuid = peripheralUuid;\n"
+        "\n"
+        "    this._hci.createLeConn(address, addressType);\n"
+        "  } else {\n"
+        "    this._connectionQueue.push(peripheralUuid);\n"
+        "  }\n"
+        "};\n",
+        "NobleBindings.prototype.connect = function(peripheralUuid) {\n"
+        "  var address = this._addresses[peripheralUuid];\n"
+        "  var addressType = this._addresseTypes[peripheralUuid];\n"
+        "\n"
+        "  if (!this._pendingConnectionUuid) {\n"
+        "    this._pendingConnectionUuid = peripheralUuid;\n"
+        "\n"
+        "    this._hci.createLeConn(address, addressType);\n"
+        "\n"
+        "    /* BUGFIX (connect() silently blackholes forever after one stuck\n"
+        "     * attempt): LE Create Connection has no built-in timeout. If the\n"
+        "     * controller never completes it, _pendingConnectionUuid never\n"
+        "     * clears, since nothing here ever cancels it -- every later\n"
+        "     * connect() call then silently queues forever with zero HCI\n"
+        "     * traffic and zero error, hanging the UI. Cancel after a timeout\n"
+        "     * so onLeConnComplete still fires (with an error) and the queue\n"
+        "     * (including whatever the user clicked meanwhile) drains. */\n"
+        "    clearTimeout(this._pendingConnectionTimeout);\n"
+        "    this._pendingConnectionTimeout = setTimeout(function() {\n"
+        "      this._hci.createLeConnCancel();\n"
+        "    }.bind(this), process.env.NOBLE_CONNECT_TIMEOUT ? parseInt(process.env.NOBLE_CONNECT_TIMEOUT, 10) : 15000);\n"
+        "  } else {\n"
+        "    this._connectionQueue.push(peripheralUuid);\n"
+        "  }\n"
+        "};\n",
+        "bindings.js: connect() function",
+    )
+
+    text = replace_once(
+        text,
+        "NobleBindings.prototype.onLeConnComplete = function(status, handle, role, addressType, address, interval, latency, supervisionTimeout, masterClockAccuracy) {\n"
+        "  var uuid = null;\n",
+        "NobleBindings.prototype.onLeConnComplete = function(status, handle, role, addressType, address, interval, latency, supervisionTimeout, masterClockAccuracy) {\n"
+        "  clearTimeout(this._pendingConnectionTimeout);\n"
+        "  this._pendingConnectionTimeout = null;\n"
+        "\n"
+        "  var uuid = null;\n",
+        "bindings.js: onLeConnComplete() start",
+    )
+
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: apply_noble_connect_patch.py <hci.js> <bindings.js>")
+    hci_path, bindings_path = sys.argv[1], sys.argv[2]
+
+    applied_hci = patch_hci(hci_path)
+    applied_bindings = patch_bindings(bindings_path)
+
+    if not applied_hci and not applied_bindings:
+        print("ALREADY_APPLIED")
+    else:
+        print("APPLIED")
+
+
+if __name__ == "__main__":
+    main()
+NOBLECONNECTPATCHEOF
+  _PATCH_PY="$(command -v python3 || command -v python)"
+  if [ -z "$_PATCH_PY" ]; then
+    err "Brak python3/python -- potrzebny do poprawki noble connect(). Zainstaluj python3 i uruchom ponownie."
+    rm -f "$_NOBLE_CONNECT_PATCH"
+    exit 1
+  fi
+  if _NOBLE_PATCH_RESULT="$("$_PATCH_PY" "$_NOBLE_CONNECT_PATCH" "$NOBLE_HCI" "$NOBLE_BINDINGS" 2>&1)"; then
+    if "$NODE_BIN" --check "$NOBLE_HCI" && "$NODE_BIN" --check "$NOBLE_BINDINGS"; then
+      ok "noble: poprawka zawieszajacego sie connect() zastosowana (${_NOBLE_PATCH_RESULT})."
+    else
+      err "Poprawka noble connect() zastosowana, ale wynikowy plik nie przechodzi 'node --check'."
+      rm -f "$_NOBLE_CONNECT_PATCH"
+      exit 1
+    fi
+  else
+    err "Nie udalo sie zastosowac poprawki noble connect(): ${_NOBLE_PATCH_RESULT}"
+    rm -f "$_NOBLE_CONNECT_PATCH"
+    exit 1
+  fi
+  rm -f "$_NOBLE_CONNECT_PATCH"
 fi
 
 # ---------------------------------------------------------------------------

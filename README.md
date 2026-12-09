@@ -54,6 +54,23 @@ modules otherwise fail to scan for devices.
   unbind/rebind of the underlying CSR8510 device every time it starts,
   before taking over the interface, so each run begins from a clean
   controller state.
+- **Connect to the target spins forever, works only ~1% of the time —
+  the actual root cause.** `noble`'s `NobleBindings.connect()` tracks one
+  single in-flight connection attempt via `this._pendingConnectionUuid`,
+  and `LE Create Connection` has **no built-in timeout**. If the
+  controller never completes it (target out of range / not in its
+  connectable window at that exact instant), nothing ever clears that
+  flag, because `noble` never sends `LE Create Connection Cancel`. Every
+  later connect attempt then just silently queues forever — zero HCI
+  traffic, zero error, `proxy.js`'s own log trail stops dead right after
+  `Acquiring target ...`. Confirmed live: a full fresh `btlejuice-proxy`
+  session showed three separate "Acquiring target" attempts and a raw
+  HCI capture (`btmon`) for that same session showing **zero**
+  `LE Create Connection` commands ever sent. This is the real explanation
+  for the earlier-observed "USB zombie state" symptom too — the installer
+  patches `noble` to cancel a stuck attempt after a timeout (default 15s,
+  override with `NOBLE_CONNECT_TIMEOUT=<ms>`) so the pending connection
+  actually resolves and the queue drains.
 - The two earlier `proxy.js` bugs (second-scan disconnect / unguarded
   `startScanning()` crash) are also patched.
 
