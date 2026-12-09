@@ -42,7 +42,12 @@
 #      silently drops advertising/connect commands, and can wedge noble's
 #      HCI socket entirely ("command tx timeout" in dmesg) when it tries to
 #      wake back up for a connect attempt. A udev rule disables autosuspend
-#      for this chipset's USB ID, applied immediately and on every boot.
+#      for this chipset's USB ID, applied immediately. Confirmed live that
+#      this udev rule does not reliably win during the kernel's very early
+#      real hotplug events on a cold boot (it works fine if re-triggered
+#      manually after boot, just not during the boot sequence itself), so
+#      a oneshot systemd service re-asserts it once the system is fully up,
+#      as a timing-independent guarantee on every boot.
 #
 # What this script does, idempotently, regardless of your starting state
 # (nothing installed / partially installed / broken install / already
@@ -896,6 +901,58 @@ if [ "$_autosuspend_fixed" -eq 1 ]; then
   ok "USB autosuspend wylaczony teraz (na zywo) dla podlaczonego(ych) dongla(i) CSR8510."
 else
   ok "Regula udev zainstalowana (zadziala przy kolejnym podlaczeniu dongla CSR8510)."
+fi
+
+# BUGFIX (autosuspend fix above does not survive a reboot): confirmed live
+# on a real machine that the udev rule installed above is correct (a
+# manual `udevadm trigger --action=add` after boot applies it instantly
+# and it holds, nothing resets it afterwards) but does NOT reliably win
+# during the kernel's very early real hotplug events on a cold boot --
+# right after boot the dongles were still at power/control=auto. This is
+# a boot-time ordering/timing issue, not a rule-correctness issue, so
+# fighting it with more udev rule tweaks is unreliable. Instead, install a
+# tiny oneshot systemd service that re-asserts power/control=on once the
+# system has reached multi-user.target (well after udev coldplug has had
+# time to settle), as a timing-independent guarantee on every boot.
+USB_POWER_SCRIPT="${INSTALL_ROOT}/usb-no-autosuspend.sh"
+USB_POWER_UNIT="/etc/systemd/system/btlejuice-no-autosuspend.service"
+log "Instaluje usluge systemd wymuszajaca brak autosuspend po kazdym boocie ..."
+cat > "$USB_POWER_SCRIPT" <<'USBPWREOF'
+#!/bin/bash
+# Force power/control=on for any currently-present CSR8510 (0a12:0001) BLE
+# dongle. See fix-btlejuice.sh section 7d for why this exists in addition
+# to the udev rule. Idempotent / harmless to run repeatedly.
+for dev in /sys/bus/usb/devices/*/idVendor; do
+  d="$(dirname "$dev")"
+  if [ "$(cat "$dev" 2>/dev/null)" = "0a12" ] && [ "$(cat "${d}/idProduct" 2>/dev/null)" = "0001" ] && [ -f "${d}/power/control" ]; then
+    echo on > "${d}/power/control" 2>/dev/null
+  fi
+done
+exit 0
+USBPWREOF
+chmod +x "$USB_POWER_SCRIPT"
+cat > "$USB_POWER_UNIT" <<UNITEOF
+[Unit]
+Description=Force USB autosuspend off for BtleJuice CSR8510 BLE dongles
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=${USB_POWER_SCRIPT}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload 2>/dev/null || true
+  if systemctl enable --now btlejuice-no-autosuspend.service >/dev/null 2>&1; then
+    ok "Usluga 'btlejuice-no-autosuspend.service' wlaczona (dziala teraz i na kazdym boocie)."
+  else
+    warn "Nie udalo sie wlaczyc usluzy systemd -- autosuspend-fix zadziala tylko do nastepnego reboota (zob. regula udev powyzej)."
+  fi
+else
+  warn "Brak 'systemctl' -- pomijam usluge systemd, zostaje tylko regula udev (moze nie przetrwac reboota)."
 fi
 
 # ---------------------------------------------------------------------------

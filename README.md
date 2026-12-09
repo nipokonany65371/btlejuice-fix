@@ -33,8 +33,15 @@ modules otherwise fail to scan for devices.
   stopped answering *any* HCI command (even a plain features read) until it
   was unbound/rebound at the USB level. The installer adds a udev rule
   (`/etc/udev/rules.d/99-btlejuice-no-autosuspend.rules`) forcing
-  `power/control=on` for this chipset's USB ID, applied immediately to any
-  dongle already plugged in and kept across reboots/replugs.
+  `power/control=on` for this chipset's USB ID — applied immediately to
+  any dongle already plugged in, and it does reliably re-apply on a
+  replug. On a **cold boot**, though, confirmed live that this udev rule
+  does not win the race against the kernel's very early real hotplug
+  events (it works fine if re-triggered manually after boot, just not
+  during the boot sequence itself) — so the installer also enables a
+  oneshot systemd service, `btlejuice-no-autosuspend.service`, that
+  re-asserts `power/control=on` once the system is fully up on every
+  boot, as a timing-independent guarantee.
 - The two earlier `proxy.js` bugs (second-scan disconnect / unguarded
   `startScanning()` crash) are also patched.
 
