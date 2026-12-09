@@ -959,9 +959,11 @@ if rfkill list 2>/dev/null | grep -A1 -i bluetooth | grep -qi "yes"; then
 else
   echo "[OK] rfkill nie blokuje Bluetootha."
 fi
+_bt_was_active=0
 if systemctl is-active --quiet bluetooth 2>/dev/null; then
   echo "[i] Usluga bluetooth byla aktywna -- zatrzymuje ja na czas dzialania ..."
   systemctl stop bluetooth 2>/dev/null
+  _bt_was_active=1
 fi
 echo "[OK] Usluga bluetoothd nie bedzie rywalizowac o adapter."
 
@@ -993,7 +995,12 @@ echo "[OK] Weryfikacja wstepna zakonczona pomyslnie -- startuje BtleJuice."
 echo "=================================================================="
 echo ""
 
-restore() { hciconfig "hci${IFACE}" up 2>/dev/null; }
+restore() {
+  hciconfig "hci${IFACE}" up 2>/dev/null
+  if [ "$_bt_was_active" -eq 1 ]; then
+    systemctl start bluetooth 2>/dev/null
+  fi
+}
 trap restore EXIT
 trap ':' INT TERM   # let node handle Ctrl+C, then still run restore
 
