@@ -80,6 +80,36 @@
 #      Fix: patch noble to cancel a stuck attempt after a timeout
 #      (default 15s, override with NOBLE_CONNECT_TIMEOUT=<ms>) so the
 #      pending connection actually resolves and the queue drains.
+#   9. Confirmed live that item 8's fix is NOT the actual blocker in the
+#      common case: across many fresh btlejuice-proxy restarts, LE Create
+#      Connection was never sent AT ALL -- not once, not even rejected --
+#      while a raw HCI capture (btmon) showed the target's advertising
+#      packets arriving correctly and constantly. The connect-timeout
+#      watchdog from item 8 never gets a chance to run, because discovery
+#      itself silently dies first. The REAL root cause, found by
+#      reproducing proxy.js's exact call sequence in isolation outside
+#      the app: proxy.js calls noble.startScanning() TWICE while already
+#      scanning (once for the "select target device" list, again right
+#      after the target is picked). noble's Gap.startScanning() has no
+#      guard for this -- it unconditionally re-sends the raw "LE Set Scan
+#      Enable (disable)" / "LE Set Scan Parameters" / "LE Set Scan Enable
+#      (enable)" HCI commands every time it's called. This driver has no
+#      per-call correlation for Command Complete events (opcode matching
+#      only), so the disable command's own Command Complete gets misread
+#      as completing the *new* start, and on the CSR8510 dongle used here
+#      the controller then never emits another LE Advertising Report
+#      again for the rest of the process's life -- zero discover events,
+#      zero LE Create Connection, exactly the observed symptom. Fix: make
+#      startScanning() a no-op (besides reconciling the duplicate-filter
+#      flag) when a scan is already starting/started, instead of blindly
+#      re-sending HCI commands every time.
+#  10. While adding item 9's fix, found a gap in item 8's own fix: the
+#      connect-timeout watchdog only gets armed on the FIRST connect()
+#      call. Once it cancels one stuck attempt and the next peripheral is
+#      dequeued, LE Create Connection is sent again with NO timeout
+#      protection at all -- a second stuck attempt then wedges forever,
+#      completely unprotected. Fix: re-arm the same watchdog in the
+#      queue-drain branch too.
 #
 # What this script does, idempotently, regardless of your starting state
 # (nothing installed / partially installed / broken install / already
@@ -1225,6 +1255,259 @@ NOBLECONNECTPATCHEOF
 fi
 
 # ---------------------------------------------------------------------------
+# 7f. BUGFIX (THE REAL root cause of "connect spins forever, ~99% of
+#     attempts never even send LE Create Connection", confirmed live by
+#     reproducing BtleJuice's exact call sequence in isolation outside the
+#     app): proxy.js calls noble.startScanning() TWICE while scanning --
+#     once in _startScanning() (for the "select target device" list), then
+#     AGAIN in acquireTarget() right after the user picks the target. Gap's
+#     startScanning() does not check whether a scan is already running: it
+#     unconditionally re-sends the raw "LE Set Scan Enable (disable)" / "LE
+#     Set Scan Parameters" / "LE Set Scan Enable (enable)" HCI commands.
+#     This driver has no per-call correlation for "Command Complete"
+#     events (just opcode matching), so the DISABLE command's own Command
+#     Complete gets misread as completing the NEW start (gap.js's
+#     _scanState was already flipped to 'starting' before any of the 3
+#     commands were even sent) -- and on the CSR8510 dongle used here, the
+#     controller then never emits another LE Advertising Report again for
+#     the rest of the process's life. Zero discover events, zero LE Create
+#     Connection, exactly the observed symptom. The noble connect-timeout
+#     patch above (7e) is a correct safety net for a genuinely stuck
+#     connection attempt, but it never even applied here because discovery
+#     itself had already silently died by the time acquireTarget() ran.
+#     Fix: make startScanning() a no-op (besides reconciling the duplicate-
+#     filter flag) when a scan is already starting/started, instead of
+#     blindly re-sending HCI commands every time it's called. Must run
+#     AFTER npm install. Idempotent: skipped if already applied.
+# ---------------------------------------------------------------------------
+NOBLE_GAP="${APP_DIR}/node_modules/noble/lib/hci-socket/gap.js"
+if [ ! -f "$NOBLE_GAP" ]; then
+  warn "Brak pliku noble (gap.js) -- pomijam poprawke podwojnego startScanning()."
+else
+  log "Lata noble: startScanning() nie wysyla ponownie komend HCI, jesli skan juz trwa ..."
+  _NOBLE_SCAN_PATCH="$(mktemp --suffix=.py)"
+  cat > "$_NOBLE_SCAN_PATCH" <<'NOBLESCANPATCHEOF'
+import sys
+
+MARKER = "DBLSCAN_GUARD_PATCH"
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: patch_gap_double_scan.py <gap.js>")
+    path = sys.argv[1]
+
+    with open(path, "r") as f:
+        content = f.read()
+
+    if MARKER in content:
+        print("ALREADY_APPLIED")
+        return
+
+    old = """Gap.prototype.startScanning = function(allowDuplicates) {
+  this._scanState = 'starting';
+  this._scanFilterDuplicates = !allowDuplicates;
+
+  // Always set scan parameters before scanning
+  // https://www.bluetooth.org/docman/handlers/downloaddoc.ashx?doc_id=229737
+  // p106 - p107
+  this._hci.setScanEnabled(false, true);
+  this._hci.setScanParameters();
+
+  if (isChip) {
+    // work around for Next Thing Co. C.H.I.P, always allow duplicates, to get scan response
+    this._scanFilterDuplicates = false;
+  }
+
+  this._hci.setScanEnabled(true, this._scanFilterDuplicates);
+};"""
+
+    new = """Gap.prototype.startScanning = function(allowDuplicates) {
+  // BUGFIX (DBLSCAN_GUARD_PATCH): btlejuice's proxy.js calls
+  // noble.startScanning() more than once while already scanning (once in
+  // _startScanning() for the device-list UI, again in acquireTarget()
+  // right after). Re-sending the raw "LE Set Scan Enable (disable)" / "LE
+  // Set Scan Parameters" / "LE Set Scan Enable (enable)" HCI commands
+  // while a scan is already running confuses this driver's own
+  // _scanState machine on at least the CSR8510 dongle: the disable
+  // command's own Command Complete event gets misread as completing the
+  // *new* start (same opcode, no per-call correlation), and from then on
+  // no further LE Advertising Report events are ever emitted again --
+  // confirmed empirically by reproducing the exact proxy.js call sequence
+  // in isolation. If a scan is already starting/started, just reconcile
+  // the duplicate-filter flag in place instead of resending any HCI
+  // commands.
+  var filterDuplicates = !allowDuplicates;
+
+  if (this._scanState === 'starting' || this._scanState === 'started') {
+    if (this._scanFilterDuplicates !== filterDuplicates) {
+      this._scanFilterDuplicates = filterDuplicates;
+    }
+    if (this._scanState === 'started') {
+      this.emit('scanStart', this._scanFilterDuplicates);
+    }
+    return;
+  }
+
+  this._scanState = 'starting';
+  this._scanFilterDuplicates = filterDuplicates;
+
+  // Always set scan parameters before scanning
+  // https://www.bluetooth.org/docman/handlers/downloaddoc.ashx?doc_id=229737
+  // p106 - p107
+  this._hci.setScanEnabled(false, true);
+  this._hci.setScanParameters();
+
+  if (isChip) {
+    // work around for Next Thing Co. C.H.I.P, always allow duplicates, to get scan response
+    this._scanFilterDuplicates = false;
+  }
+
+  this._hci.setScanEnabled(true, this._scanFilterDuplicates);
+};"""
+
+    if old not in content:
+        raise SystemExit("PATTERN_NOT_FOUND")
+
+    content = content.replace(old, new, 1)
+    with open(path, "w") as f:
+        f.write(content)
+    print("APPLIED")
+
+
+if __name__ == "__main__":
+    main()
+NOBLESCANPATCHEOF
+  _PATCH_PY="$(command -v python3 || command -v python)"
+  if [ -z "$_PATCH_PY" ]; then
+    err "Brak python3/python -- potrzebny do poprawki noble startScanning(). Zainstaluj python3 i uruchom ponownie."
+    rm -f "$_NOBLE_SCAN_PATCH"
+    exit 1
+  fi
+  if _NOBLE_SCAN_RESULT="$("$_PATCH_PY" "$_NOBLE_SCAN_PATCH" "$NOBLE_GAP" 2>&1)"; then
+    if "$NODE_BIN" --check "$NOBLE_GAP"; then
+      ok "noble: poprawka podwojnego startScanning() zastosowana (${_NOBLE_SCAN_RESULT})."
+    else
+      err "Poprawka noble startScanning() zastosowana, ale wynikowy plik nie przechodzi 'node --check'."
+      rm -f "$_NOBLE_SCAN_PATCH"
+      exit 1
+    fi
+  else
+    err "Nie udalo sie zastosowac poprawki noble startScanning(): ${_NOBLE_SCAN_RESULT}"
+    rm -f "$_NOBLE_SCAN_PATCH"
+    exit 1
+  fi
+  rm -f "$_NOBLE_SCAN_PATCH"
+fi
+
+# ---------------------------------------------------------------------------
+# 7g. BUGFIX (gap found in the 7e connect-timeout patch itself): the
+#     watchdog added in 7e only gets armed on the FIRST connect() call.
+#     Once it cancels one stuck attempt and NobleBindings.onLeConnComplete
+#     dequeues the next queued peripheral, createLeConn is sent again with
+#     NO timeout protection at all -- a second stuck attempt then wedges
+#     forever, completely unprotected, same symptom as before 7e existed.
+#     Fix: re-arm the same watchdog in the queue-drain branch too. Must
+#     run AFTER 7e (depends on createLeConnCancel existing already) and
+#     AFTER npm install. Idempotent: skipped if already applied.
+# ---------------------------------------------------------------------------
+if [ ! -f "$NOBLE_BINDINGS" ]; then
+  warn "Brak pliku noble (bindings.js) -- pomijam poprawke re-armowania timeoutu w kolejce connect()."
+else
+  log "Lata noble: re-armowanie timeoutu connect() po zdjeciu nastepnego z kolejki ..."
+  _NOBLE_QUEUE_PATCH="$(mktemp --suffix=.py)"
+  cat > "$_NOBLE_QUEUE_PATCH" <<'NOBLEQUEUEPATCHEOF'
+import sys
+
+MARKER = "QUEUEDRAIN_TIMEOUT_REARM"
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: patch_bindings_queue_drain_timeout.py <bindings.js>")
+    path = sys.argv[1]
+
+    with open(path, "r") as f:
+        content = f.read()
+
+    if MARKER in content:
+        print("ALREADY_APPLIED")
+        return
+
+    old = """  if (this._connectionQueue.length > 0) {
+    var peripheralUuid = this._connectionQueue.shift();
+
+    address = this._addresses[peripheralUuid];
+    addressType = this._addresseTypes[peripheralUuid];
+
+    this._pendingConnectionUuid = peripheralUuid;
+
+    this._hci.createLeConn(address, addressType);
+  } else {
+    this._pendingConnectionUuid = null;
+  }
+};"""
+
+    new = """  if (this._connectionQueue.length > 0) {
+    var peripheralUuid = this._connectionQueue.shift();
+
+    address = this._addresses[peripheralUuid];
+    addressType = this._addresseTypes[peripheralUuid];
+
+    this._pendingConnectionUuid = peripheralUuid;
+
+    this._hci.createLeConn(address, addressType);
+
+    /* BUGFIX (QUEUEDRAIN_TIMEOUT_REARM): the connect-timeout watchdog added
+     * above only gets armed on the FIRST connect() call. Once it cancels one
+     * stuck attempt and this branch dequeues the next one, createLeConn is
+     * sent again with no timeout protection at all -- a second stuck
+     * attempt then wedges forever, unprotected, exactly like before the
+     * first fix. Re-arm the same watchdog here too. */
+    clearTimeout(this._pendingConnectionTimeout);
+    this._pendingConnectionTimeout = setTimeout(function() {
+      this._hci.createLeConnCancel();
+    }.bind(this), process.env.NOBLE_CONNECT_TIMEOUT ? parseInt(process.env.NOBLE_CONNECT_TIMEOUT, 10) : 15000);
+  } else {
+    this._pendingConnectionUuid = null;
+  }
+};"""
+
+    if old not in content:
+        raise SystemExit("PATTERN_NOT_FOUND")
+
+    content = content.replace(old, new, 1)
+    with open(path, "w") as f:
+        f.write(content)
+    print("APPLIED")
+
+
+if __name__ == "__main__":
+    main()
+NOBLEQUEUEPATCHEOF
+  _PATCH_PY="$(command -v python3 || command -v python)"
+  if [ -z "$_PATCH_PY" ]; then
+    err "Brak python3/python -- potrzebny do poprawki noble connect() queue drain. Zainstaluj python3 i uruchom ponownie."
+    rm -f "$_NOBLE_QUEUE_PATCH"
+    exit 1
+  fi
+  if _NOBLE_QUEUE_RESULT="$("$_PATCH_PY" "$_NOBLE_QUEUE_PATCH" "$NOBLE_BINDINGS" 2>&1)"; then
+    if "$NODE_BIN" --check "$NOBLE_BINDINGS"; then
+      ok "noble: poprawka re-armowania timeoutu w kolejce connect() zastosowana (${_NOBLE_QUEUE_RESULT})."
+    else
+      err "Poprawka noble queue-drain zastosowana, ale wynikowy plik nie przechodzi 'node --check'."
+      rm -f "$_NOBLE_QUEUE_PATCH"
+      exit 1
+    fi
+  else
+    err "Nie udalo sie zastosowac poprawki noble queue-drain: ${_NOBLE_QUEUE_RESULT}"
+    rm -f "$_NOBLE_QUEUE_PATCH"
+    exit 1
+  fi
+  rm -f "$_NOBLE_QUEUE_PATCH"
+fi
+
+# ---------------------------------------------------------------------------
 # 8. Install wrapper commands
 # ---------------------------------------------------------------------------
 #
@@ -1342,6 +1625,17 @@ _csr_usb_reset() {
   for _t in 1 2 3 4 5 6 7 8 9 10; do
     if hciconfig "hci${IFACE}" >/dev/null 2>&1; then
       echo "[OK] hci${IFACE} wrocil po resecie USB."
+      # BUGFIX (autosuspend regresja wprowadzona przez TEN reset): udev
+      # re-applikuje power/control=on po unbind/bind poprzez regule
+      # zainstalowana w kroku 7d, ale to jest wyscig -- jesli go przegramy
+      # (np. przy ponownym starcie w trakcie tej samej sesji, po tym jak
+      # systemd oneshot z 7d juz sie wykonal przy boocie i nie zrobi tego
+      # znowu), autosuspend wraca i dongiel usypia w polowie sesji. Nie
+      # polegamy na udev -- wymuszamy to sami, od razu po resecie.
+      if [ -f "${_usb_path}/power/control" ]; then
+        echo on > "${_usb_path}/power/control" 2>/dev/null
+        echo "[OK] power/control=on wymuszone bezposrednio dla ${_usb_id} (nie polegam na udev)."
+      fi
       return 0
     fi
     sleep 1

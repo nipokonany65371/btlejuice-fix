@@ -71,6 +71,32 @@ modules otherwise fail to scan for devices.
   patches `noble` to cancel a stuck attempt after a timeout (default 15s,
   override with `NOBLE_CONNECT_TIMEOUT=<ms>`) so the pending connection
   actually resolves and the queue drains.
+- **Connect spins forever — the actual, confirmed root cause.** The
+  connect-timeout patch above is a correct safety net, but across many fresh
+  sessions it never even got a chance to run: `LE Create Connection` was
+  never sent at the HCI level, not once — confirmed with a raw `btmon`
+  capture showing the target's advertising packets arriving correctly and
+  constantly the whole time. Found by reproducing `proxy.js`'s exact call
+  sequence in isolation, outside the app: `proxy.js` calls
+  `noble.startScanning()` **twice** while already scanning — once to
+  populate the "select target device" list, again right after the target
+  is picked. `noble`'s `Gap.startScanning()` has no guard for this: it
+  unconditionally re-sends the raw `LE Set Scan Enable` (disable) /
+  `LE Set Scan Parameters` / `LE Set Scan Enable` (enable) HCI commands
+  every time it's called, with no per-call correlation for the resulting
+  `Command Complete` events (opcode matching only). The disable command's
+  own `Command Complete` gets misread as completing the *new* start, and on
+  the CSR8510 dongle used here the controller then never emits another
+  `LE Advertising Report` again for the rest of the process's life — zero
+  discover events, zero `LE Create Connection`, exactly the observed
+  symptom. The installer patches `noble`'s `startScanning()` to no-op
+  (besides reconciling the duplicate-filter flag) when a scan is already
+  starting/started, instead of blindly resending HCI commands.
+- **Gap found in the connect-timeout patch itself.** The watchdog only got
+  armed on the *first* `connect()` call; once it cancelled one stuck
+  attempt and the next queued peripheral was dequeued, `LE Create
+  Connection` was sent again with no timeout protection at all. The
+  installer re-arms the same watchdog in the queue-drain branch too.
 - The two earlier `proxy.js` bugs (second-scan disconnect / unguarded
   `startScanning()` crash) are also patched.
 
