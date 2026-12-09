@@ -1508,6 +1508,142 @@ NOBLEQUEUEPATCHEOF
 fi
 
 # ---------------------------------------------------------------------------
+# 7h. Diagnostic logging left in from debugging the 7f/7g root cause live
+#     (kept on request): prints what profile data proxy.js sends to core.js
+#     for the clone (ad_records/scan_data/name/address/service count), and
+#     whether FakeDevice construction succeeds, so a stuck "no fake device
+#     visible" case can be diagnosed the same way without re-adding this by
+#     hand. Purely additive logging -- does not change behaviour. Must run
+#     AFTER npm install. Idempotent: skipped if already applied.
+# ---------------------------------------------------------------------------
+CORE_JS="${APP_DIR}/core.js"
+if [ ! -f "$CORE_JS" ] || [ ! -f "${APP_DIR}/proxy.js" ]; then
+  warn "Brak core.js/proxy.js -- pomijam logi diagnostyczne profilu klona."
+else
+  log "Dodaje logi diagnostyczne [DBGPROFILE]/[DBGSENDPROFILE] (profil klona) ..."
+  _DEBUG_PROFILE_PATCH="$(mktemp --suffix=.py)"
+  cat > "$_DEBUG_PROFILE_PATCH" <<'DEBUGPROFILEPATCHEOF'
+import sys
+
+MARKER = "DBGPROFILE"
+
+
+def replace_once(text, old, new, label):
+    count = text.count(old)
+    if count == 0:
+        raise SystemExit("ANCHOR_NOT_FOUND: " + label)
+    return text.replace(old, new, 1)
+
+
+def patch_core(path):
+    with open(path, "r") as f:
+        text = f.read()
+    if MARKER in text:
+        return False
+
+    text = replace_once(
+        text,
+        "  this.proxy.removeAllListeners('profile');\n"
+        "  this.proxy.on('profile', function(p){\n"
+        "    this.profile = p;\n"
+        "    client.emit('profile', p);\n"
+        "\n"
+        "    this.createFakeDevice(p);\n"
+        "  }.bind(this));",
+        "  this.proxy.removeAllListeners('profile');\n"
+        "  this.proxy.on('profile', function(p){\n"
+        "    console.log('[DBGPROFILE] got profile event, ad_records=' + JSON.stringify(p && p.ad_records) + ' scan_data=' + JSON.stringify(p && p.scan_data) + ' name=' + JSON.stringify(p && p.name) + ' address=' + JSON.stringify(p && p.address) + ' services=' + (p && p.services ? Object.keys(p.services).length : 'N/A'));\n"
+        "    this.profile = p;\n"
+        "    client.emit('profile', p);\n"
+        "\n"
+        "    try {\n"
+        "      this.createFakeDevice(p);\n"
+        "      console.log('[DBGPROFILE] createFakeDevice() returned OK');\n"
+        "    } catch (e) {\n"
+        "      console.log('[DBGPROFILE] createFakeDevice() THREW: ' + e.stack);\n"
+        "    }\n"
+        "  }.bind(this));",
+        "core.js: this.proxy.on('profile', ...)",
+    )
+
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
+
+def patch_proxy(path):
+    with open(path, "r") as f:
+        text = f.read()
+    if MARKER + "SEND" in text or "DBGSENDPROFILE" in text:
+        return False
+
+    text = replace_once(
+        text,
+        "    this.setGattHandlers();\n"
+        "    this.state = 'forwarding';\n"
+        "    this.send('profile', this.formatProfile());\n"
+        "    this.send('ready', true);\n"
+        "    console.log('[status] Proxy configured and ready to relay !'.green);",
+        "    this.setGattHandlers();\n"
+        "    this.state = 'forwarding';\n"
+        "    try {\n"
+        "      var _dbgProfile = this.formatProfile();\n"
+        "      console.log('[DBGSENDPROFILE] formatProfile() OK, ad_records=' + JSON.stringify(_dbgProfile.ad_records) + ' services=' + _dbgProfile.services.length + ' client=' + (this.client ? 'present' : 'NULL'));\n"
+        "      this.send('profile', _dbgProfile);\n"
+        "      console.log('[DBGSENDPROFILE] send(profile) done');\n"
+        "    } catch (e) {\n"
+        "      console.log('[DBGSENDPROFILE] THREW: ' + e.stack);\n"
+        "    }\n"
+        "    this.send('ready', true);\n"
+        "    console.log('[status] Proxy configured and ready to relay !'.green);",
+        "proxy.js: onCharacteristicDiscovered() profile send",
+    )
+
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: add_debug_profile_logging.py <core.js> <proxy.js>")
+    core_path, proxy_path = sys.argv[1], sys.argv[2]
+
+    applied_core = patch_core(core_path)
+    applied_proxy = patch_proxy(proxy_path)
+
+    if not applied_core and not applied_proxy:
+        print("ALREADY_APPLIED")
+    else:
+        print("APPLIED")
+
+
+if __name__ == "__main__":
+    main()
+DEBUGPROFILEPATCHEOF
+  _PATCH_PY="$(command -v python3 || command -v python)"
+  if [ -z "$_PATCH_PY" ]; then
+    err "Brak python3/python -- potrzebny do logow diagnostycznych profilu klona."
+    rm -f "$_DEBUG_PROFILE_PATCH"
+    exit 1
+  fi
+  if _DEBUG_PROFILE_RESULT="$("$_PATCH_PY" "$_DEBUG_PROFILE_PATCH" "$CORE_JS" "${APP_DIR}/proxy.js" 2>&1)"; then
+    if "$NODE_BIN" --check "$CORE_JS" && "$NODE_BIN" --check "${APP_DIR}/proxy.js"; then
+      ok "Logi diagnostyczne profilu klona dodane (${_DEBUG_PROFILE_RESULT})."
+    else
+      err "Logi diagnostyczne dodane, ale wynikowy plik nie przechodzi 'node --check'."
+      rm -f "$_DEBUG_PROFILE_PATCH"
+      exit 1
+    fi
+  else
+    err "Nie udalo sie dodac logow diagnostycznych profilu klona: ${_DEBUG_PROFILE_RESULT}"
+    rm -f "$_DEBUG_PROFILE_PATCH"
+    exit 1
+  fi
+  rm -f "$_DEBUG_PROFILE_PATCH"
+fi
+
+# ---------------------------------------------------------------------------
 # 8. Install wrapper commands
 # ---------------------------------------------------------------------------
 #
