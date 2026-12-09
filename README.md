@@ -23,6 +23,18 @@ modules otherwise fail to scan for devices.
   advertising (`0x2036`/`0x2037`/`0x2039`, with the legacy-PDU bit, still
   compatible with legacy centrals) on BT 5.0+. Override with
   `BLENO_HCI_EXT_ADV=0` (force legacy) or `=1` (force extended).
+- **Clone invisible / connect fails even with everything above fixed.** On
+  real CSR8510 (`0a12:0001`, "Parani-UD100" rebrand) dongles, USB **runtime
+  autosuspend** (on by default) suspends the adapter mid-session. Confirmed
+  live on a two-dongle setup: the clone-side dongle spent almost the entire
+  session suspended (advertising commands silently dropped, phone sees
+  nothing), and the proxy-side dongle suspended and failed to wake cleanly
+  — `dmesg` showed `hciN: command tx timeout`, after which the adapter
+  stopped answering *any* HCI command (even a plain features read) until it
+  was unbound/rebound at the USB level. The installer adds a udev rule
+  (`/etc/udev/rules.d/99-btlejuice-no-autosuspend.rules`) forcing
+  `power/control=on` for this chipset's USB ID, applied immediately to any
+  dongle already plugged in and kept across reboots/replugs.
 - The two earlier `proxy.js` bugs (second-scan disconnect / unguarded
   `startScanning()` crash) are also patched.
 
@@ -50,6 +62,22 @@ sudo btlejuice -u 127.0.0.1 -w -i hci1
 ```
 
 To restore normal OS Bluetooth later: `sudo systemctl unmask bluetooth`.
+
+### If an adapter stops responding mid-session
+
+Re-running the installer prevents this going forward (udev rule, applied
+live too), but if a dongle got wedged by autosuspend *before* you updated,
+`hciconfig hciN down`/`up` alone usually won't recover it — these chipsets
+need a real USB-level reset:
+
+```sh
+echo '<busid>' | sudo tee /sys/bus/usb/drivers/usb/unbind
+echo '<busid>' | sudo tee /sys/bus/usb/drivers/usb/bind
+```
+
+Find `<busid>` (e.g. `3-3.3`) with `readlink -f /sys/class/bluetooth/hciN/device`
+(strip the trailing `:1.0`). Then restart the `btlejuice`/`btlejuice-proxy`
+process that was using that interface.
 
 ## Diagnostic script (`noble-diag.sh`)
 

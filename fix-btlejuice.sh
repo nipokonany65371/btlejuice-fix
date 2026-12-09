@@ -37,6 +37,12 @@
 #      air and the phone never sees the clone. bleno's hci.js is patched to
 #      use extended advertising (0x2036/0x2037/0x2039, legacy-PDU bit) on
 #      BT 5.0+; override with BLENO_HCI_EXT_ADV=0|1.
+#   6. On real CSR8510 ("Parani-UD100") dongles, USB runtime autosuspend
+#      (on by default) suspends the adapter mid-session: a suspended radio
+#      silently drops advertising/connect commands, and can wedge noble's
+#      HCI socket entirely ("command tx timeout" in dmesg) when it tries to
+#      wake back up for a connect attempt. A udev rule disables autosuspend
+#      for this chipset's USB ID, applied immediately and on every boot.
 #
 # What this script does, idempotently, regardless of your starting state
 # (nothing installed / partially installed / broken install / already
@@ -834,6 +840,62 @@ if check_module_loads bleno; then
   ok "Modul 'bleno' laduje sie poprawnie."
 else
   warn "Modul 'bleno' nie laduje sie (uzywany tylko do tworzenia falszywego urzadzenia BLE, pkt. 4.3):"
+fi
+
+# ---------------------------------------------------------------------------
+# 7d. BUGFIX (clone still invisible / connect still fails even though
+#     scanning, the socket filter and extended-advertising fixes above are
+#     all fine): on real CSR8510 ("Parani-UD100" rebrand, USB ID 0a12:0001)
+#     dongles the kernel's USB runtime autosuspend (on by default, ~2s idle
+#     timeout) suspends the adapter mid-session. Confirmed live on a real
+#     two-dongle setup:
+#       - the clone-side dongle spent nearly its entire session suspended
+#         (a few seconds "active" out of 20+ minutes) -- a suspended radio
+#         silently drops bleno's advertising commands, so the fake device
+#         never actually goes on air even though bleno thinks it succeeded;
+#       - the proxy-side dongle suspended mid-session and did not wake up
+#         cleanly: dmesg logged "hciN: command tx timeout" (twice), and the
+#         adapter then stopped answering ANY live HCI command at all --
+#         even a plain "read features" via hciconfig timed out -- until it
+#         was unbound/rebound at the USB level. noble's connect attempts to
+#         the real target fail the same way.
+#     Fix: a udev rule forces power/control=on (no autosuspend, ever) for
+#     any USB device matching this chipset's vendor/product ID, so it
+#     survives reboots and being plugged into a different port. Also
+#     applied immediately below to whatever matching dongle is already
+#     plugged in, so a reboot/replug isn't required right after installing.
+# ---------------------------------------------------------------------------
+UDEV_RULE="/etc/udev/rules.d/99-btlejuice-no-autosuspend.rules"
+log "Wylaczam USB autosuspend dla dongli BLE CSR8510 / Parani-UD100 (0a12:0001) ..."
+cat > "$UDEV_RULE" <<'UDEVEOF'
+# BtleJuice fix: CSR8510 ("Parani-UD100" rebrand) BLE dongles go into USB
+# runtime autosuspend after ~2s idle. A suspended radio silently drops
+# bleno's advertising commands (clone never goes on air) and can wedge
+# noble's HCI socket ("command tx timeout" in dmesg) when it tries to wake
+# up mid-connect. Keep these dongles powered at all times.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="0a12", ATTR{idProduct}=="0001", TEST=="power/control", ATTR{power/control}="on"
+UDEVEOF
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules 2>/dev/null || warn "udevadm control --reload-rules nie powiodlo sie (regula zadziala po nastepnym podlaczeniu/reboot)."
+  udevadm trigger --action=add --attr-match=idVendor=0a12 2>/dev/null || true
+else
+  warn "Brak 'udevadm' -- regula zadziala po reboot/replug dongla, ale nie teraz."
+fi
+# Belt-and-braces: apply directly to whatever matching dongle is already
+# plugged in right now, in case the udevadm trigger above didn't catch it.
+_autosuspend_fixed=0
+for _dev in /sys/bus/usb/devices/*/idVendor; do
+  _d="$(dirname "$_dev")"
+  if [ "$(cat "$_dev" 2>/dev/null)" = "0a12" ] && [ "$(cat "${_d}/idProduct" 2>/dev/null)" = "0001" ] && [ -f "${_d}/power/control" ]; then
+    if echo on > "${_d}/power/control" 2>/dev/null; then
+      _autosuspend_fixed=1
+    fi
+  fi
+done
+if [ "$_autosuspend_fixed" -eq 1 ]; then
+  ok "USB autosuspend wylaczony teraz (na zywo) dla podlaczonego(ych) dongla(i) CSR8510."
+else
+  ok "Regula udev zainstalowana (zadziala przy kolejnym podlaczeniu dongla CSR8510)."
 fi
 
 # ---------------------------------------------------------------------------
