@@ -42,6 +42,18 @@ modules otherwise fail to scan for devices.
   oneshot systemd service, `btlejuice-no-autosuspend.service`, that
   re-asserts `power/control=on` once the system is fully up on every
   boot, as a timing-independent guarantee.
+- **Connect to the target spins forever / fails ~99% of the time.** On the
+  same CSR8510 dongles, a failed or abandoned `LE Create Connection` attempt
+  can leave the controller's firmware stuck in a "zombie" connection-attempt
+  state — `noble`/`bleno` never send `LE Create Connection Cancel` on
+  timeout or error. Confirmed live with a raw HCI capture (`btmon`): across
+  a full session only one `LE Create Connection` command was ever sent, and
+  the controller rejected it with `0x0C` Command Disallowed, while the web
+  UI still reported "connected" from stale state. Plain `hciconfig down`/`up`
+  does **not** clear this. `btlejuice-run` now does a full USB-level
+  unbind/rebind of the underlying CSR8510 device every time it starts,
+  before taking over the interface, so each run begins from a clean
+  controller state.
 - The two earlier `proxy.js` bugs (second-scan disconnect / unguarded
   `startScanning()` crash) are also patched.
 
@@ -85,6 +97,12 @@ echo '<busid>' | sudo tee /sys/bus/usb/drivers/usb/bind
 Find `<busid>` (e.g. `3-3.3`) with `readlink -f /sys/class/bluetooth/hciN/device`
 (strip the trailing `:1.0`). Then restart the `btlejuice`/`btlejuice-proxy`
 process that was using that interface.
+
+Note: `btlejuice-run` now does this USB reset automatically every time it
+starts (for CSR8510 dongles). So if a connect attempt gets stuck mid-session
+(the "zombie connection" issue above), the fastest fix is simply to stop
+(`Ctrl+C`) and restart `btlejuice-proxy`/`btlejuice` — no manual unbind/bind
+needed anymore.
 
 ## Diagnostic script (`noble-diag.sh`)
 

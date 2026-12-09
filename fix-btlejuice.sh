@@ -48,6 +48,20 @@
 #      manually after boot, just not during the boot sequence itself), so
 #      a oneshot systemd service re-asserts it once the system is fully up,
 #      as a timing-independent guarantee on every boot.
+#   7. On the same CSR8510 dongles, a failed/abandoned LE Create Connection
+#      attempt can leave the controller's firmware stuck in a "zombie"
+#      connection-attempt state: noble/bleno never send LE Create
+#      Connection Cancel on timeout/error, so every subsequent connect
+#      attempt to the target device comes back 0x0C Command Disallowed (or
+#      never even reaches the HCI layer), and the web UI spins forever.
+#      Confirmed live with a raw HCI capture (btmon): across a full
+#      session only one LE Create Connection command was ever sent, and
+#      it was rejected with Command Disallowed, yet the UI still reported
+#      "connected" from stale state. hciconfig down/up does not clear
+#      this -- it needs a full USB-level power cycle. btlejuice-run now
+#      unbinds/rebinds the underlying USB device (only for CSR8510,
+#      idVendor=0a12/idProduct=0001) every time it starts, before taking
+#      over the interface.
 #
 # What this script does, idempotently, regardless of your starting state
 # (nothing installed / partially installed / broken install / already
@@ -1029,6 +1043,58 @@ echo ""
 echo "=================================================================="
 echo "[i] Weryfikacja wstepna interfejsu hci${IFACE} przed uruchomieniem"
 echo "=================================================================="
+
+# 0) Pelny reset USB konkretnego dongla CSR8510 (Parani-UD100), jesli to
+#    wlasnie on jest pod hci${IFACE}. Stary firmware tych dongli potrafi
+#    utkwic z "zombie" proba polaczenia (LE Create Connection), ktorej
+#    noble/bleno nigdy nie anuluja poprawnie (brak LE Create Connection
+#    Cancel po przerwanej/nieudanej probie) -- objawia sie to pozniej
+#    jako wieczne "Command Disallowed" na KAZDEJ kolejnej probie connect
+#    do urzadzenia docelowego (UI wisi w nieskonczonosc / "kolko sie
+#    kreci"), nawet gdy sam adapter dziala i skanuje poprawnie. Samo
+#    "hciconfig down/up" (krok 4 nizej) tego NIE czysci -- potrzebny jest
+#    pelny power-cycle na poziomie USB (unbind/bind), ktory wymusza
+#    ponowny boot firmware'u kontrolera i kasuje ten zombie-stan.
+#    Dotyczy to tylko CSR8510 (idVendor=0a12, idProduct=0001) -- inny
+#    sprzet (np. wbudowany kontroler Intel) jest pomijany bez zmian.
+_csr_usb_reset() {
+  local _dev_path _usb_path _depth _vid _pid _usb_id _t
+  _dev_path="$(readlink -f "/sys/class/bluetooth/hci${IFACE}/device" 2>/dev/null)"
+  [ -n "$_dev_path" ] || return 0
+
+  _usb_path="$_dev_path"
+  _depth=0
+  while [ "$_depth" -lt 6 ] && [ ! -f "${_usb_path}/idVendor" ]; do
+    _usb_path="$(dirname "$_usb_path")"
+    _depth=$((_depth + 1))
+  done
+  [ -f "${_usb_path}/idVendor" ] || return 0
+
+  _vid="$(cat "${_usb_path}/idVendor" 2>/dev/null)"
+  _pid="$(cat "${_usb_path}/idProduct" 2>/dev/null)"
+  if [ "$_vid" != "0a12" ] || [ "$_pid" != "0001" ]; then
+    return 0
+  fi
+
+  _usb_id="$(basename "$_usb_path")"
+  echo "[i] Wykryto CSR8510 pod hci${IFACE} (USB ${_usb_id}) -- pelny reset USB"
+  echo "    przed startem, zeby wyczyscic ewentualny zombie-stan polaczenia"
+  echo "    z poprzedniej sesji (patrz komentarz wyzej)."
+  echo "$_usb_id" > /sys/bus/usb/drivers/usb/unbind 2>/dev/null
+  sleep 1.5
+  echo "$_usb_id" > /sys/bus/usb/drivers/usb/bind 2>/dev/null
+
+  for _t in 1 2 3 4 5 6 7 8 9 10; do
+    if hciconfig "hci${IFACE}" >/dev/null 2>&1; then
+      echo "[OK] hci${IFACE} wrocil po resecie USB."
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[!] UWAGA: hci${IFACE} nie wrocil w ciagu 10s po resecie USB (sprawdz dmesg)." >&2
+  return 0
+}
+_csr_usb_reset
 
 # 1) Czy interfejs w ogole istnieje. Jesli nie -- to problem sprzetowy/
 #    sterownikowy (zly port USB, martwy dongiel, ...), ktorego zaden skrypt
